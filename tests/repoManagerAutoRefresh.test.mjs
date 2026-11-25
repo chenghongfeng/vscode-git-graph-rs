@@ -24,6 +24,12 @@ const watcherStubs = [];
 const workspaceFolderHandlers = [];
 const vscodeStub = {
 	Uri: { file: (p) => ({ fsPath: p, path: p }) },
+	RelativePattern: class RelativePattern {
+		constructor(base, pattern) {
+			this.base = base;
+			this.pattern = pattern;
+		}
+	},
 	env: { language: 'en' },
 	ViewColumn: { Active: 1, Beside: 2, One: 1, Two: 2, Three: 3, Four: 4, Five: 5, Six: 6, Seven: 7, Eight: 8, Nine: 9 },
 	workspace: {
@@ -63,8 +69,8 @@ const { RepoManager } = await import('../out/repoManager.js');
 function makeRepoManager({ repos = {}, repoRoot = async () => null, savedRepos = [] } = {}) {
 	const configHandlers = [];
 	const manager = new RepoManager(
-		{ repoRoot, trackRemoteTags: async () => {}, getSubmodules: async () => [], closeRepository() {} },
-		{ getRepos: () => ({ ...repos }), getIgnoredRepos: () => [], saveRepos: (state) => { savedRepos.push(state); }, setIgnoredRepos() {} },
+		{ repoRoot, trackRemoteTags: async () => {}, getSubmodules: async () => [], getWorktrees: async () => [], closeRepository() {} },
+		{ getRepos: () => ({ ...repos }), getIgnoredRepos: () => [], getLastActiveRepo: () => null, setLastActiveRepo() {}, transferRepo() {}, saveRepos: (state) => { savedRepos.push(state); }, setIgnoredRepos() {} },
 		(handler) => {
 			configHandlers.push(handler);
 			return { dispose() {} };
@@ -93,10 +99,17 @@ async function waitFor(predicate, timeoutMs = 2000) {
 	return predicate();
 }
 
-const isFolderWatcher = (watcher) => watcher.pattern.endsWith('/**');
-const isConfigWatcher = (watcher) => watcher.pattern === '**/.vscode/git-graph-rs.json';
+const normalisePath = (p) => {
+	const normalised = p.replace(/\\/g, '/');
+	return process.platform === 'win32' && /^[a-z]:\//.test(normalised)
+		? normalised[0].toUpperCase() + normalised.slice(1)
+		: normalised;
+};
+const formatPattern = (pattern) => (typeof pattern === 'string' ? pattern : `${pattern.base}/${pattern.pattern}`);
+const isFolderWatcher = (watcher) => formatPattern(watcher.pattern).endsWith('/**');
+const isConfigWatcher = (watcher) => formatPattern(watcher.pattern) === '**/.vscode/git-graph-rs.json';
 const live = (watchers) => watchers.filter((w) => !w.disposed);
-const patterns = (watchers) => watchers.map((w) => w.pattern);
+const patterns = (watchers) => watchers.map((w) => formatPattern(w.pattern));
 
 afterEach(() => {
 	// Test-scoped state lives on the module-level stubs: clear what each test set
@@ -114,7 +127,7 @@ describe('RepoManager watching vs. repository.autoRefresh', () => {
 			const { manager } = makeRepoManager();
 			await settleStartup();
 
-			assert.deepEqual(patterns(live(watcherStubs.filter(isFolderWatcher))), [dirA.replace(/\\/g, '/') + '/**', dirB.replace(/\\/g, '/') + '/**'],
+			assert.deepEqual(patterns(live(watcherStubs.filter(isFolderWatcher))), [normalisePath(dirA) + '/**', normalisePath(dirB) + '/**'],
 				'one watcher per workspace folder');
 			assert.deepEqual(patterns(live(watcherStubs.filter(isConfigWatcher))), ['**/.vscode/git-graph-rs.json'],
 				'one watcher for the External Configuration Files');
@@ -145,7 +158,7 @@ describe('RepoManager watching vs. repository.autoRefresh', () => {
 		vscodeStub.workspace.workspaceFolders = [{ uri: { fsPath: dir } }];
 		// Sorted: the External Configuration File watcher is created by the constructor, the folder
 		// watchers at the end of the startup scan - the order says nothing about the contract
-		const expected = ['**/.vscode/git-graph-rs.json', dir.replace(/\\/g, '/') + '/**'].sort();
+		const expected = ['**/.vscode/git-graph-rs.json', normalisePath(dir) + '/**'].sort();
 		const livePatterns = () => patterns(live(watcherStubs)).sort();
 		try {
 			const { configHandlers } = makeRepoManager();
@@ -173,7 +186,7 @@ describe('RepoManager watching vs. repository.autoRefresh', () => {
 	it('still reads the External Configuration Files on activation when autoRefresh is disabled', async () => {
 		configValues['repository.autoRefresh'] = false;
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-ws-cfg-'));
-		const repo = dir.replace(/\\/g, '/');
+		const repo = normalisePath(dir);
 		// A repository known from a previous session without pins, whose External Configuration File
 		// (edited while the editor was closed) pins a branch: nothing watches for it now, so the
 		// activation read is what applies it

@@ -1488,6 +1488,12 @@ export class GitGraphView extends Disposable {
 				});
 				break;
 			case 'loadCommits': {
+				const normalizedRepo = getPathFromStr(msg.repo);
+				if (normalizedRepo !== this.currentRepo) {
+					const selectedRepo = await this.repoManager.getKnownRepo(normalizedRepo);
+					if (this.isDisposed() || selectedRepo === null || selectedRepo !== this.currentRepo) break;
+				}
+				const repo = this.currentRepo;
 				this.loadCommitsRefreshId = msg.refreshId;
 				const startTime = Date.now();
 				// Remote-tracking refs dominate the ref scan on repositories with many of them (a
@@ -1496,14 +1502,14 @@ export class GitGraphView extends Disposable {
 				// asynchronously (see `sendRemoteRefsFollowUp`). Only while the view is EMPTY for
 				// this repository: once it renders commits for `msg.repo`, a stripped response would
 				// regress it.
-				const deferRemoteRefs = msg.showRemoteBranches && this.viewCommitsRepo !== msg.repo;
+				const deferRemoteRefs = msg.showRemoteBranches && this.viewCommitsRepo !== repo;
 				// A hard refresh (e.g. the Refresh button) must observe fresh repository state even if
 				// the commit cache is still warm (e.g. a watcher event swallowed by the watcher's
 				// post-action suppression window): bypass the commit cache
 				if (!msg.gerritFetchRefs) {
 					// Gerrit integration disabled for this repository: load the commits without any Gerrit data
 					const commitData = await this.getCommitsCached(msg, null, true, msg.hard, deferRemoteRefs);
-					if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) break;
+					if (!this.isCurrentCommitLoad(msg, repo)) break;
 					this.sendMessage({
 						command: 'loadCommits',
 						refreshId: msg.refreshId,
@@ -1512,18 +1518,18 @@ export class GitGraphView extends Disposable {
 						uncommittedPending: true,
 						...commitData
 					});
-					if (commitData.commits.length > 0) this.viewCommitsRepo = msg.repo;
+					if (commitData.commits.length > 0) this.viewCommitsRepo = repo;
 					this.logger.log('Loaded ' + commitData.commits.length + ' commits in ' + (Date.now() - startTime) + ' ms');
 					// runs asynchronously (never awaited): the remote refs first, then the "Uncommitted Changes" status on top of the complete data
-					void this.sendRemoteRefsFollowUp(msg, null, commitData, null, true, msg.hard)
-						.then((complete) => this.sendUncommittedChangesFollowUp(msg, complete))
+					void this.sendRemoteRefsFollowUp(msg, null, commitData, null, true, msg.hard, repo)
+						.then((complete) => this.sendUncommittedChangesFollowUp(msg, complete, undefined, repo))
 						.catch((err) => this.logger.logError('loadCommits follow-up failed: ' + err));
 				} else if (this.gerritCache.has(msg.repo) && msg.hard !== true && !this.gerritStaleRepos.has(msg.repo)
 					&& this.gerritCache.get(msg.repo)!.fetchLimit === this.gerritFetchLimitOf(msg)) {
 					// The Gerrit data is already cached (under the requested fetch limit): serve it instantly from the cache
 					const page = await this.loadGerritPage(msg, this.gerritCache.get(msg.repo)!, null, null, deferRemoteRefs);
-					if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) break;
 					const commitData = page.commitData;
+					if (!this.isCurrentCommitLoad(msg, repo)) break;
 					this.sendMessage({
 						command: 'loadCommits',
 						refreshId: msg.refreshId,
@@ -1532,11 +1538,11 @@ export class GitGraphView extends Disposable {
 						uncommittedPending: true,
 						...commitData
 					});
-					if (commitData.commits.length > 0) this.viewCommitsRepo = msg.repo;
+					if (commitData.commits.length > 0) this.viewCommitsRepo = repo;
 					this.logger.log('Loaded ' + commitData.commits.length + ' commits in ' + (Date.now() - startTime) + ' ms');
 					// runs asynchronously (never awaited): the remote refs first, then the "Uncommitted Changes" status on top of the complete data
-					void this.sendRemoteRefsFollowUp(msg, page.refs, commitData, page.states, true, msg.hard)
-						.then((complete) => this.sendUncommittedChangesFollowUp(msg, complete, page.states))
+					void this.sendRemoteRefsFollowUp(msg, page.refs, commitData, page.states, true, msg.hard, repo)
+						.then((complete) => this.sendUncommittedChangesFollowUp(msg, complete, page.states, repo))
 						.catch((err) => this.logger.logError('loadCommits follow-up failed: ' + err));
 				} else {
 					// No fresh Gerrit data (the extension just started, the repository was marked
@@ -1555,7 +1561,7 @@ export class GitGraphView extends Disposable {
 					const staleRefs = stalePage !== null ? stalePage.refs : null;
 					const staleStates = stalePage !== null ? stalePage.states : null;
 					const commitData = stalePage !== null ? stalePage.commitData : await this.getCommitsCached(msg, null, true, msg.hard, deferRemoteRefs);
-					if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) break;
+					if (!this.isCurrentCommitLoad(msg, repo)) break;
 					this.sendMessage({
 						command: 'loadCommits',
 						refreshId: msg.refreshId,
@@ -1565,15 +1571,15 @@ export class GitGraphView extends Disposable {
 						uncommittedPending: true,
 						...commitData
 					});
-					if (commitData.commits.length > 0) this.viewCommitsRepo = msg.repo;
+					if (commitData.commits.length > 0) this.viewCommitsRepo = repo;
 					// runs asynchronously (never awaited): the remote refs, then the Gerrit pipeline
 					// on top of the complete data, then the "Uncommitted Changes" status last (on
 					// the commit data the Gerrit stages actually rendered, which may be fresher)
-					void this.sendRemoteRefsFollowUp(msg, staleRefs, commitData, staleStates, true, msg.hard).then(async (complete) => {
-						if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) return;
-						const result = await this.loadCommitsGerritFollowUp(msg, staleRefs, complete);
-						if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) return;
-						await this.sendUncommittedChangesFollowUp(msg, result.commitData, result.states);
+					void this.sendRemoteRefsFollowUp(msg, staleRefs, commitData, staleStates, true, msg.hard, repo).then(async (complete) => {
+						if (!this.isCurrentCommitLoad(msg, repo)) return;
+						const result = await this.loadCommitsGerritFollowUp(msg, staleRefs, complete, repo);
+						if (!this.isCurrentCommitLoad(msg, repo)) return;
+						await this.sendUncommittedChangesFollowUp(msg, result.commitData, result.states, repo);
 					}).catch((err) => this.logger.logError('loadCommits gerrit follow-up failed: ' + err));
 				}
 				break;
@@ -1630,13 +1636,37 @@ export class GitGraphView extends Disposable {
 			}
 			case 'loadRepoInfo': {
 				this.loadRepoInfoRefreshId = msg.refreshId;
+				// Select the repository in request order. A slow read for the previous selection
+				// must not change which repository is watched or restored on reopening the view.
+				// Requests normally carry the known, normalised path; a caller passing a native
+				// path (the automation API) is mapped onto it.
+				const selectedRepo = await this.repoManager.getKnownRepo(getPathFromStr(msg.repo));
+				if (this.isDisposed() || this.loadRepoInfoRefreshId !== msg.refreshId) break;
+				if (selectedRepo === null) {
+					// The repository is no longer known (e.g. removed or ignored while the webview
+					// still listed it): tell the webview so it refreshes its repository list rather
+					// than issuing a follow-up loadCommits that would be dropped.
+					this.sendMessage({
+						command: 'loadRepoInfo',
+						refreshId: msg.refreshId,
+						branches: [],
+						head: null,
+						remotes: [],
+						stashes: [],
+						error: null,
+						isRepo: false,
+						operationState: { type: null, conflictedFiles: [], progress: null }
+					});
+					break;
+				}
+				this.setCurrentRepo(selectedRepo);
 				const startTime = Date.now();
 				// The remote-tracking refs are NOT scanned for this response while the view is
 				// EMPTY for this repository (see `viewCommitsRepo`): the branch dropdown starts
 				// local-only, and the complete list rides along the follow-up `loadCommits`
 				// response that carries the remote pills — the branch list and the pills come from
 				// the same ref scan, so it is run once.
-				const deferRemoteRefs = msg.showRemoteBranches && this.viewCommitsRepo !== msg.repo;
+				const deferRemoteRefs = msg.showRemoteBranches && this.viewCommitsRepo !== selectedRepo;
 				const [repoInfo, operationState] = await Promise.all([
 					this.dataSource.getRepoInfo(msg.repo, msg.showRemoteBranches, msg.showStashes, msg.hideRemotes, deferRemoteRefs),
 					this.dataSource.getOperationState(msg.repo)
@@ -1645,10 +1675,11 @@ export class GitGraphView extends Disposable {
 				let isRepo = true;
 				if (repoInfo.error) {
 					// If an error occurred, check to make sure the repo still exists
-					isRepo = (await this.dataSource.repoRoot(msg.repo)) !== null;
-					if (this.isDisposed() || this.loadRepoInfoRefreshId !== msg.refreshId) break;
-					if (!isRepo) repoInfo.error = null; // If the error is caused by the repo no longer existing, clear the error message
+					const root = await this.dataSource.repoRoot(msg.repo);
+					isRepo = root !== null && path.relative(root, getPathFromStr(msg.repo)) === '';
 				}
+				if (this.isDisposed() || this.loadRepoInfoRefreshId !== msg.refreshId) break;
+				if (!isRepo) repoInfo.error = null; // Let the webview refresh its repository list
 				this.sendMessage({
 					command: 'loadRepoInfo',
 					refreshId: msg.refreshId,
@@ -1658,25 +1689,6 @@ export class GitGraphView extends Disposable {
 					operationState: operationState
 				});
 				this.logger.log('Loaded repository info in ' + (Date.now() - startTime) + ' ms (' + repoInfo.branches.length + ' branches)');
-				if (msg.repo !== this.currentRepo && this.repoManager.isKnownRepo(msg.repo) && isRepo) {
-					this.currentRepo = msg.repo;
-					this.extensionState.setLastActiveRepo(msg.repo);
-					// With `repository.autoRefresh` disabled the view must not watch the repository:
-					// no file system watchers are created, and the graph only refreshes on a manual
-					// Refresh (or on the response of a Git action the user ran).
-					if (getConfig().autoRefresh) {
-						this.repoFileWatcher.start(msg.repo);
-					} else {
-						this.repoFileWatcher.stop();
-					}
-					// The signature of the previous repository says nothing about this one
-					this.lastRepoSignature = null;
-					// The uncommitted count of the previous repository says nothing about this one
-					this.uncommittedStabiliser.reset();
-					if (this.viewCommitsRepo !== msg.repo) {
-						this.viewCommitsRepo = null;
-					}
-				}
 				break;
 			}
 			case 'loadRepos':
@@ -1982,6 +1994,34 @@ export class GitGraphView extends Disposable {
 		}
 	}
 
+	private setCurrentRepo(repo: string | null) {
+		if (repo === this.currentRepo) return;
+		this.currentRepo = repo;
+		this.loadCommitsRefreshId++;
+		if (repo === null) {
+			this.repoFileWatcher.stop();
+		} else {
+			this.extensionState.setLastActiveRepo(repo);
+			// With `repository.autoRefresh` disabled the view must not watch the repository:
+			// no file system watchers are created, and the graph only refreshes on a manual
+			// Refresh (or on the response of a Git action the user ran).
+			if (getConfig().autoRefresh) {
+				this.repoFileWatcher.start(repo);
+			} else {
+				this.repoFileWatcher.stop();
+			}
+		}
+		this.lastRepoSignature = null;
+		this.uncommittedStabiliser.reset();
+		if (this.viewCommitsRepo !== repo) {
+			this.viewCommitsRepo = null;
+		}
+	}
+
+	private isCurrentCommitLoad(msg: RequestLoadCommits, repo: string = getPathFromStr(msg.repo)) {
+		return !this.isDisposed() && repo === this.currentRepo && msg.refreshId === this.loadCommitsRefreshId;
+	}
+
 	private update() {
 		this.panel.webview.html = this.getHtmlForWebview();
 	}
@@ -2123,7 +2163,7 @@ export class GitGraphView extends Disposable {
 			body = `<body class="unableToLoad">
 			<h2>${t('unableToLoadGitGraph')}</h2>
 			<p class="unableToLoadMessage">${t('noReposWhenLastScanned')}</p>
-			<p>${t('noReposHint', 'https://github.com/mhutchie/vscode-git-graph/wiki/Extension-Settings#max-depth-of-repo-search')}</p>
+			<p>${t('noReposHint', 'https://github.com/neophack/vscode-git-graph-rs#working-with-multiple-repositories')}</p>
 			<p><div id="rescanForReposBtn" class="roundedBtn" role="button" tabindex="0">${t('rescanForReposButton')}</div></p>
 			<script nonce="${nonce}">(function(){
 				var api = acquireVsCodeApi(), btn = document.getElementById('rescanForReposBtn');
@@ -2391,7 +2431,7 @@ export class GitGraphView extends Disposable {
 	 * @param commitData The commit data already sent in the initial response.
 	 * @param gerritStates The Gerrit states already sent in the initial response (unaffected by this follow-up).
 	 */
-	private async sendUncommittedChangesFollowUp(msg: RequestLoadCommits, commitData: GitCommitData, gerritStates: GerritChangeState[] | null = null) {
+	private async sendUncommittedChangesFollowUp(msg: RequestLoadCommits, commitData: GitCommitData, gerritStates: GerritChangeState[] | null = null, repo: string = getPathFromStr(msg.repo)) {
 		// Match dataSource.getCommits: only prepend the row when HEAD is among the loaded commits
 		// (with a filter or cutoff excluding HEAD, the row would have no parent in the graph).
 		if (!getConfig().showUncommittedChanges || commitData.head === null || commitData.error !== null) return;
@@ -2403,7 +2443,7 @@ export class GitGraphView extends Disposable {
 		// state for the next refresh to settle
 		let attemptsLeft = Math.ceil((2 * GitGraphView.UNCOMMITTED_ZERO_CONFIRM_MS) / GitGraphView.UNCOMMITTED_RECHECK_MS);
 		while (true) {
-			if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId || (this.currentRepo !== null && msg.repo !== this.currentRepo)) return; // superseded by a newer load request or repo switch
+			if (!this.isCurrentCommitLoad(msg, repo)) return; // superseded by a newer load request
 
 			if (msg.hard === true) {
 				// A hard refresh wiped the view (the row included) before this pipeline started, so
@@ -2795,9 +2835,9 @@ export class GitGraphView extends Disposable {
 	 *          data of that response — which stage 1 may have reloaded with fresher change refs
 	 *          than `pendingCommitData`.
 	 */
-	private async loadCommitsGerritFollowUp(msg: RequestLoadCommits, previousRefs: string[] | null, pendingCommitData: GitCommitData): Promise<{ states: GerritChangeState[] | null, commitData: GitCommitData }> {
+	private async loadCommitsGerritFollowUp(msg: RequestLoadCommits, previousRefs: string[] | null, pendingCommitData: GitCommitData, repo: string = getPathFromStr(msg.repo)): Promise<{ states: GerritChangeState[] | null, commitData: GitCommitData }> {
 		const cache = await this.loadGerritData(msg.repo, msg.gerritStatusFilter, this.gerritFetchLimitOf(msg), msg.hard === true);
-		if (this.loadCommitsRefreshId !== msg.refreshId) return { states: null, commitData: pendingCommitData }; // superseded by a newer load request
+		if (!this.isCurrentCommitLoad(msg, repo)) return { states: null, commitData: pendingCommitData }; // superseded by a newer load request
 
 		if (cache === null) {
 			// The Gerrit pipeline failed: degrade to the plain view (as before)
@@ -2810,7 +2850,7 @@ export class GitGraphView extends Disposable {
 		// to the one already rendered keeps the current graph, skipping the getCommits round-trip
 		// (which dominates the load time on large repositories).
 		const page = await this.loadGerritPage(msg, cache, previousRefs, pendingCommitData, false);
-		if (this.loadCommitsRefreshId !== msg.refreshId) return { states: null, commitData: page.commitData }; // superseded by a newer load request
+		if (!this.isCurrentCommitLoad(msg, repo)) return { states: null, commitData: page.commitData }; // superseded by a newer load request
 		await this.sendGerritLoadStage(msg, GitGraphView.lightGerritStates(page.states), page.commitData);
 
 		// Stage 2 (review information): the event timelines arrive last, on the unchanged graph
@@ -2864,10 +2904,10 @@ export class GitGraphView extends Disposable {
 	 *                    must not serve the follow-up a stale complete entry).
 	 * @returns The complete commit data (the freshly loaded one, or `commitData` when nothing changed).
 	 */
-	private async sendRemoteRefsFollowUp(msg: RequestLoadCommits, gerritRefs: ReadonlyArray<string> | null, commitData: GitCommitData, gerritStates: GerritChangeState[] | null, deferUncommittedChanges: boolean, forceFresh: boolean): Promise<GitCommitData> {
+	private async sendRemoteRefsFollowUp(msg: RequestLoadCommits, gerritRefs: ReadonlyArray<string> | null, commitData: GitCommitData, gerritStates: GerritChangeState[] | null, deferUncommittedChanges: boolean, forceFresh: boolean, repo: string = getPathFromStr(msg.repo)): Promise<GitCommitData> {
 		if (!msg.showRemoteBranches || commitData.error !== null) return commitData;
 		const complete = await this.getCommitsCached(msg, gerritRefs, deferUncommittedChanges, forceFresh, false);
-		if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) return complete; // superseded by a newer load request
+		if (!this.isCurrentCommitLoad(msg, repo)) return complete; // superseded by a newer load request
 
 		if (remoteRefsFollowUpChanged(commitData, complete)) {
 			this.sendMessage({
@@ -3059,6 +3099,7 @@ export class GitGraphView extends Disposable {
 	 * @param event The repository-set change.
 	 */
 	private handleReposChange(event: RepoChangeEvent) {
+		if (this.currentRepo !== null && event.repos[this.currentRepo] === undefined) this.setCurrentRepo(null);
 		const loadViewTo = event.loadRepo !== null ? { repo: event.loadRepo } : null;
 		if ((event.numRepos === 0 && this.isGraphViewLoaded) || (event.numRepos > 0 && !this.isGraphViewLoaded)) {
 			this.loadViewTo = loadViewTo;
